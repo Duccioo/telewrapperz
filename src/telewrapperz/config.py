@@ -63,6 +63,11 @@ def load_config():
         action="store_false",
         help="Do not send notification when command completes",
     )
+    parser.add_argument(
+        "--safe-close",
+        action="store_true",
+        help="Keep the wrapper open after the command ends, until it is closed from Telegram",
+    )
 
     args = parser.parse_args()
 
@@ -71,6 +76,7 @@ def load_config():
     update_interval = None
     enable_log = args.log
     show_disk = args.show_disk
+    safe_close = args.safe_close
     enable_cpu_temperature_alert = True
     notify_on_completion = True
     if args.notify_on_completion is not None:
@@ -100,6 +106,8 @@ def load_config():
                         enable_log = _as_bool(settings.get("enable_log"))
                     if not show_disk and "show_disk" in settings:
                         show_disk = _as_bool(settings.get("show_disk"))
+                    if not safe_close and "safe_close" in settings:
+                        safe_close = _as_bool(settings.get("safe_close"))
                     if "enable_cpu_temperature_alert" in settings:
                         enable_cpu_temperature_alert = _as_bool(
                             settings.get("enable_cpu_temperature_alert")
@@ -135,6 +143,8 @@ def load_config():
                         enable_log = ini_config["Settings"].getboolean("enable_log")
                     if not show_disk and ini_config["Settings"].get("show_disk"):
                         show_disk = ini_config["Settings"].getboolean("show_disk")
+                    if not safe_close and ini_config["Settings"].get("safe_close"):
+                        safe_close = ini_config["Settings"].getboolean("safe_close")
                     if ini_config["Settings"].get("enable_cpu_temperature_alert"):
                         enable_cpu_temperature_alert = ini_config[
                             "Settings"
@@ -171,6 +181,9 @@ def load_config():
     if not show_disk and os.environ.get("TELEWRAPPERZ_SHOW_DISK"):
         show_disk = _as_bool(os.environ.get("TELEWRAPPERZ_SHOW_DISK"))
 
+    if not safe_close and os.environ.get("TELEWRAPPERZ_SAFE_CLOSE"):
+        safe_close = _as_bool(os.environ.get("TELEWRAPPERZ_SAFE_CLOSE"))
+
     if (
         args.notify_on_completion is None
         and os.environ.get("TELEWRAPPERZ_NOTIFY_ON_COMPLETION") is not None
@@ -196,4 +209,5 @@ def load_config():
         max(0.1, float(queue_check_interval)),
         show_disk,
         notify_on_completion,
+        safe_close,
     )

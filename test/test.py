@@ -9,7 +9,11 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+import psutil
+from telegram.error import NetworkError
+
 from telewrapperz.bot import TeleWrapperzBot
+from telewrapperz.cli import wrapper_exit_code
 from telewrapperz.config import load_config
 from telewrapperz.logs import LogBuffer, process_terminal_output, strip_ansi
 from telewrapperz.process import ProcessManager
@@ -146,6 +150,7 @@ def test_config_enable_log_from_yaml():
             queue_check_interval,
             show_disk,
             notify_on_completion,
+            safe_close,
         ) = load_config()
     finally:
         sys.argv = original_argv
@@ -162,6 +167,7 @@ def test_config_enable_log_from_yaml():
     assert queue_until is None
     assert queue_check_interval == 7
     assert notify_on_completion is True
+    assert safe_close is False
 
 
 def test_queue_condition_single():
@@ -267,6 +273,7 @@ async def test_cpu_temperature_alert():
 
     assert len(api.messages) == 2
     assert "91°C" in api.messages[0]["text"]
+    assert bot.hostname in api.messages[0]["text"]
 
 
 async def test_bot_queue_lifecycle():
@@ -364,6 +371,7 @@ async def test_bot_queue_lifecycle():
     assert bot.queue_ready
     assert len(api.messages) == 1
     assert "Queue Condition Met" in api.messages[0]["text"]
+    assert bot.hostname in api.messages[0]["text"]
 
     # Dashboard text reflects waiting for approval state
     text_ready = bot.build_dashboard_text()
@@ -461,7 +469,7 @@ async def test_bot_notify_completion_success():
     assert "Done!" in msg["text"]
     assert "Duration:" in msg["text"]
     assert "Finished at:" in msg["text"]
-    assert msg["reply_markup"] is not None
+    assert msg["reply_markup"] is None  # the wrapper closes by itself
 
     # Calling again does not resend
     success_second = await bot.notify_completion(api)
@@ -565,6 +573,141 @@ async def test_bot_notify_completion_disabled():
     assert len(api.messages) == 0
 
 
+async def test_terminate_stops_children():
+    buf = LogBuffer()
+    # "&&" keeps the shell alive as the parent of the actual command
+    command = f'"{sys.executable}" -c "import time; time.sleep(60)" && echo next'
+    manager = ProcessManager(command, str(ROOT), buf)
+    task = asyncio.create_task(manager.run())
+    children = []
+    for _ in range(100):
+        await asyncio.sleep(0.1)
+        if manager.process:
+            children = psutil.Process(manager.process.pid).children(recursive=True)
+            if children:
+                break
+    assert children
+
+    manager.terminate()
+    await asyncio.wait_for(task, 10)
+    assert manager.is_running is False
+    assert manager.return_code != 0
+    assert "next" not in buf.get_lines()
+    _, alive = psutil.wait_procs(children, timeout=2)
+    assert not alive
+
+
+def test_cpu_sample_is_reused():
+    original = psutil.cpu_percent
+    samples = iter([10.0, 80.0])
+    psutil.cpu_percent = lambda interval=None: next(samples)
+    try:
+        monitor = SystemMonitor()
+        assert [monitor.get_metrics()["cpu"] for _ in range(3)] == [10.0] * 3
+        monitor._cpu_sampled_at -= monitor.CPU_SAMPLE_SECONDS
+        assert [monitor.get_metrics()["cpu"] for _ in range(3)] == [80.0] * 3
+        monitor.close()
+    finally:
+        psutil.cpu_percent = original
+
+
+def test_wrapper_exit_code():
+    assert wrapper_exit_code(0) == 0
+    assert wrapper_exit_code(3) == 3
+    assert wrapper_exit_code(-15) == 143
+    assert wrapper_exit_code(None) == 1
+
+
+def test_config_safe_close():
+    original_argv = sys.argv[:]
+    base = ["telewrapperz", "--token", "tok", "--chat_id", "123"]
+    try:
+        sys.argv = [*base, "cmd"]
+        assert load_config()[11] is False
+        sys.argv = [*base, "--safe-close", "cmd"]
+        assert load_config()[11] is True
+        for suffix, content in [
+            (".yaml", "settings:\n  safe_close: true\n"),
+            (".ini", "[Settings]\nsafe_close = true\n"),
+        ]:
+            with tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False) as f:
+                f.write(content)
+            sys.argv = [*base, "--config", f.name, "cmd"]
+            try:
+                assert load_config()[11] is True
+            finally:
+                Path(f.name).unlink()
+    finally:
+        sys.argv = original_argv
+
+
+async def test_bot_finish_closes_unless_safe_close():
+    class DummyMonitor:
+        def get_stats(self):
+            return (1.0, 2.0, 42.0, "")
+
+    class DummyProcess:
+        has_started = True
+        is_running = False
+        return_code = 0
+        log_buffer = LogBuffer()
+
+    class FlakyBotApi:
+        """Fails the first call of each kind, like a short network drop."""
+
+        def __init__(self):
+            self.messages = []
+            self.edits = []
+            self.documents = []
+            self.failed = set()
+
+        def fail_once(self, kind):
+            if kind not in self.failed:
+                self.failed.add(kind)
+                raise NetworkError("connection lost")
+
+        async def send_message(self, **kwargs):
+            self.fail_once("send")
+            self.messages.append(kwargs)
+
+        async def edit_message_text(self, **kwargs):
+            self.fail_once("edit")
+            self.edits.append(kwargs)
+
+        async def send_document(self, **kwargs):
+            self.documents.append(kwargs)
+
+    with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as f:
+        f.write("full log\n")
+    try:
+        for safe_close in (False, True):
+            bot = TeleWrapperzBot(
+                "token",
+                "chat",
+                "cmd",
+                DummyProcess(),
+                DummyMonitor(),
+                5,
+                log_file_path=f.name,
+                safe_close=safe_close,
+            )
+            bot.RETRY_DELAYS = (0, 0)
+            bot.dashboard_message_id = 1
+            api = FlakyBotApi()
+            await bot.finish(api)
+
+            assert bot.shutdown_signal is not safe_close
+            assert len(api.messages) == 1
+            assert len(api.edits) == 1
+            assert "Done" in api.edits[0]["text"]
+            # Buttons only while someone answers them; otherwise attach the log
+            for msg in (api.messages[0], api.edits[0]):
+                assert (msg["reply_markup"] is not None) is safe_close
+            assert len(api.documents) == (0 if safe_close else 1)
+    finally:
+        Path(f.name).unlink()
+
+
 def run_case(name, fn):
     try:
         fn()
@@ -606,6 +749,9 @@ def main():
             "config_notify_on_completion_flag_and_yaml",
             test_config_notify_on_completion_flag_and_yaml,
         ),
+        ("config_safe_close", test_config_safe_close),
+        ("cpu_sample_is_reused", test_cpu_sample_is_reused),
+        ("wrapper_exit_code", test_wrapper_exit_code),
         ("queue_condition_single", test_queue_condition_single),
         (
             "queue_condition_compound_and_metrics",
@@ -623,6 +769,7 @@ def main():
 
     for async_name, async_fn in [
         ("process_manager_exit_code", test_process_manager_exit_code),
+        ("terminate_stops_children", test_terminate_stops_children),
         ("cpu_temperature_alert", test_cpu_temperature_alert),
         ("bot_queue_lifecycle", test_bot_queue_lifecycle),
         ("bot_notify_completion_success", test_bot_notify_completion_success),
@@ -631,6 +778,10 @@ def main():
             test_bot_notify_completion_failure_with_log,
         ),
         ("bot_notify_completion_disabled", test_bot_notify_completion_disabled),
+        (
+            "bot_finish_closes_unless_safe_close",
+            test_bot_finish_closes_unless_safe_close,
+        ),
     ]:
         total += 1
         if asyncio.run(run_async_case(async_name, async_fn)):

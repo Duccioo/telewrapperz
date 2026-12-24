@@ -2,6 +2,9 @@ import asyncio
 import os
 import platform
 import sys
+
+import psutil
+
 from telewrapperz.logs import process_terminal_output
 
 # Detect operating system
@@ -23,6 +26,7 @@ class ProcessManager:
         self.is_running = False
         self.has_started = False
         self.return_code = None
+        self._stopping = []  # process tree being terminated
 
         # Initialize log file
         if self.log_file_path:
@@ -117,7 +121,9 @@ class ProcessManager:
                     except OSError:
                         break
 
-                if wait_task.done():
+                # On terminate the shell dies first: keep streaming until its
+                # children, which may be saving their state, are gone too.
+                if wait_task.done() and not self._alive_stopping():
                     # Drain remaining output
                     try:
                         while True:
@@ -147,10 +153,51 @@ class ProcessManager:
         self.return_code = await wait_task
         self.is_running = False
 
-    def terminate(self):
-        if self.process and self.is_running:
+    def _alive_stopping(self):
+        alive = []
+        for proc in self._stopping:
             try:
-                self.process.terminate()
-                self.log_buffer.append("\n[WRAPPER] Sent SIGTERM to process...\n")
-            except Exception as e:
-                self.log_buffer.append(f"\n[WRAPPER] Error killing: {e}\n")
+                if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                    alive.append(proc)
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.Error:
+                alive.append(proc)
+        return alive
+
+    def terminate(self):
+        """Stops the shell and everything it launched.
+
+        The first call asks politely (SIGTERM), later calls force (SIGKILL).
+        """
+        if not self.process or not self.is_running:
+            return
+        force = bool(self._stopping)
+        try:
+            roots = self._alive_stopping()
+            if not force:
+                roots = [psutil.Process(self.process.pid)]
+            tree = list(roots)
+            for root in roots:
+                try:
+                    tree += [
+                        child
+                        for child in root.children(recursive=True)
+                        if child not in tree
+                    ]
+                except psutil.NoSuchProcess:
+                    pass
+            self._stopping = tree
+            for proc in tree:
+                try:
+                    proc.kill() if force else proc.terminate()
+                except psutil.NoSuchProcess:
+                    pass
+            self.log_buffer.append(
+                "\n[WRAPPER] Killed process tree.\n"
+                if force
+                else "\n[WRAPPER] Sent SIGTERM to process tree. "
+                "Press Terminate again to force.\n"
+            )
+        except Exception as e:
+            self.log_buffer.append(f"\n[WRAPPER] Error killing: {e}\n")

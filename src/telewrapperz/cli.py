@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 import asyncio
+import html
 import os
+import socket
 import sys
-from collections import deque
 from datetime import datetime
 from telegram.constants import ParseMode
 from telegram.ext import Application, CallbackQueryHandler
@@ -27,6 +28,7 @@ async def run_test_mode(token, chat_id):
             print("📨 Sending test message to Telegram...")
             msg_text = (
                 "🔔 <b>Telewrapperz Test</b>\n\n"
+                f"🖥 <b>{html.escape(socket.gethostname())}</b>\n"
                 "If you see this message, the bot is working properly!\n"
                 "Checking system statistics..."
             )
@@ -68,6 +70,15 @@ async def run_test_mode(token, chat_id):
         sys.exit(1)
 
 
+def wrapper_exit_code(return_code):
+    """Maps the command's return code to the wrapper's own exit code."""
+    if return_code is None:  # never started, or closed before it ended
+        return 1
+    if return_code < 0:  # killed by a signal: same convention as shells
+        return 128 - return_code
+    return return_code
+
+
 async def main():
     (
         command,
@@ -81,6 +92,7 @@ async def main():
         queue_check_interval,
         show_disk,
         notify_on_completion,
+        safe_close,
     ) = load_config()
 
     if not token or not chat_id:
@@ -114,9 +126,17 @@ async def main():
     app = Application.builder().token(token).build()
 
     async def run_and_notify():
-        await process_manager.run()
-        await bot.notify_completion(app.bot)
-        await bot.update_dashboard_message(app.bot, force=True)
+        try:
+            await process_manager.run()
+        except Exception as e:
+            print(f"Error running command: {e}")
+            process_manager.is_running = False
+            if process_manager.return_code is None:
+                process_manager.return_code = 1
+            log_buffer.append(f"\n[WRAPPER] Error running command: {e}\n")
+        await bot.finish(app.bot)
+        if safe_close:
+            print("Command finished. Close the wrapper from Telegram or press Ctrl+C.")
 
     async def start_process():
         nonlocal process_task
@@ -137,6 +157,7 @@ async def main():
         start_process=start_process,
         show_disk=show_disk,
         enable_completion_notification=notify_on_completion,
+        safe_close=safe_close,
     )
 
     app.add_handler(CallbackQueryHandler(bot.handle_button))
@@ -165,13 +186,15 @@ async def main():
         await app.stop()
 
     system_monitor.close()
+    return wrapper_exit_code(process_manager.return_code)
 
 
 def entry_point():
     try:
-        asyncio.run(main())
+        sys.exit(asyncio.run(main()))
     except KeyboardInterrupt:
         print("\nInterrupted manually.")
+        sys.exit(130)
 
 
 if __name__ == "__main__":

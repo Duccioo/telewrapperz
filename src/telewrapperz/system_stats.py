@@ -1,5 +1,7 @@
-import psutil
+import time
 import warnings
+
+import psutil
 
 # Optional pynvml handling for NVIDIA GPU stats
 try:
@@ -13,7 +15,13 @@ except ImportError:
 
 
 class SystemMonitor:
+    # psutil measures CPU since its previous call, so calls too close together
+    # return a meaningless 0.0. Reuse the last sample within this window.
+    CPU_SAMPLE_SECONDS = 1.0
+
     def __init__(self):
+        self._cpu = psutil.cpu_percent(interval=0.1)
+        self._cpu_sampled_at = time.monotonic()
         self.gpu_available = False
         if PYNVML_INSTALLED:
             try:
@@ -21,6 +29,13 @@ class SystemMonitor:
                 self.gpu_available = True
             except Exception:
                 pass
+
+    def _get_cpu(self):
+        now = time.monotonic()
+        if now - self._cpu_sampled_at >= self.CPU_SAMPLE_SECONDS:
+            self._cpu = psutil.cpu_percent()
+            self._cpu_sampled_at = now
+        return self._cpu
 
     def get_disk_info(self, path="."):
         """Returns formatted disk usage string and numeric metrics."""
@@ -40,7 +55,7 @@ class SystemMonitor:
 
     def get_metrics(self):
         """Collects system metrics in a structured dictionary."""
-        cpu = psutil.cpu_percent()
+        cpu = self._get_cpu()
         mem = psutil.virtual_memory().percent
         cpu_temp = None
         try:

@@ -23,7 +23,7 @@
 | 💾 **Log Saving** | Use `--log` to automatically save the full command output locally and download it via Telegram |
 | ⏳ **Queue Mode** | Hold a command until CPU/RAM/VRAM/Disk meets a condition, then notify with a launch button |
 | 💽 **Disk Monitoring** | View available disk space on the dashboard with `--show-disk` |
-| 🔔 **Completion Alerts** | Push notification when command finishes (success or failure) with duration, exit code, tail logs, and attached log on failure |
+| 🔔 **Completion Alerts** | Push notification when command finishes (success or failure) with duration, exit code, tail logs, and the attached log (on failure, or whenever the wrapper closes by itself) |
 
 ---
 
@@ -79,6 +79,7 @@ settings:
   enable_log: true      # save full output and enable the Telegram download button
   enable_cpu_temperature_alert: true  # notify once when CPU exceeds 90°C
   notify_on_completion: true  # push notification when command finishes (default: true)
+  safe_close: false     # true = keep the wrapper open until you close it from Telegram
   show_disk: true       # display available disk space on the dashboard
   queue_until: "ram<80"  # optional: keep the command queued until the condition is true
   queue_check_interval: 30  # optional seconds between checks
@@ -124,9 +125,22 @@ telewrapperz --queue-until "ram<80" "python -u my_training_script.py --epochs 10
 # Display remaining disk space on the dashboard
 telewrapperz --show-disk "python train.py"
 
+# Keep the wrapper open after the command ends, until you close it from Telegram
+telewrapperz --safe-close "python train.py"
+
 # Test your bot connection
 telewrapperz --test
 ```
+
+### When the Command Ends
+
+By default the wrapper sends the completion notification, updates the dashboard one last time and exits on its own. The final messages have no buttons, because no process is left to answer them. If log saving is enabled, the full log is attached to the notification.
+
+Use `--safe-close` (or `settings.safe_close: true`, or `TELEWRAPPERZ_SAFE_CLOSE=true`) to keep the wrapper open with its **Download Log** and **Close Wrapper** buttons until you close it from Telegram.
+
+The wrapper exits with the same code as the command, so `telewrapperz "python train.py" && next_step` only continues on success. If the command never ran (for example, a cancelled queue), it exits with `1`.
+
+**Terminate Process** stops the command and everything it launched. On Linux and macOS the first press sends `SIGTERM`, so scripts can save their state; press it again to force the stop. On Windows the stop is always immediate.
 
 ### Progress Bar Demo
 
@@ -242,6 +256,7 @@ GPU 0: 87% | VRAM: 8.2/24.0GB (34%)
 | `--show-disk`, `--disk` | Display remaining disk space on the Telegram dashboard |
 | `--notify-on-completion` | Send push notification when command finishes (enabled by default) |
 | `--no-notify` | Disable push notification when command completes |
+| `--safe-close` | Keep the wrapper open after the command ends, until it is closed from Telegram |
 | `--test` | Run a connection test |
 | `--queue-until` | Hold execution until condition is met (e.g. `ram<80`, `cpu<50`, `vram<90`, `disk<80`) |
 | `--queue-check-interval` | Seconds between queue condition checks; defaults to `update_interval` |
@@ -258,7 +273,7 @@ When enabled, Telewrapperz writes logs to:
 telewrapperz_log/telewrapperz_YYYYMMDD_HHMMSS.log
 ```
 
-The Telegram dashboard also shows a **Download Log** button while that file exists.
+The Telegram dashboard also shows a **Download Log** button while the wrapper is open. When the wrapper closes by itself, the log is sent with the completion notification (unless `--no-notify` is set).
 
 ---
 

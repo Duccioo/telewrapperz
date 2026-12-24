@@ -14,6 +14,8 @@ from telewrapperz.logs import MAX_LOG_LINES, strip_ansi
 
 class TeleWrapperzBot:
     CPU_TEMPERATURE_ALERT_THRESHOLD = 90
+    # Waits between attempts for messages that must not be lost
+    RETRY_DELAYS = (2, 5, 15)
 
     def __init__(
         self,
@@ -30,6 +32,7 @@ class TeleWrapperzBot:
         start_process=None,
         show_disk=False,
         enable_completion_notification=True,
+        safe_close=False,
     ):
         self.token = token
         self.chat_id = chat_id
@@ -42,6 +45,7 @@ class TeleWrapperzBot:
         self.cpu_temperature_alert_sent = False
         self.enable_completion_notification = enable_completion_notification
         self.completion_notification_sent = False
+        self.safe_close = safe_close
         self.queue_until = queue_until
         self.queue_check_interval = queue_check_interval or update_interval
         self.start_process = start_process
@@ -57,6 +61,11 @@ class TeleWrapperzBot:
 
         self.dashboard_message_id = None
         self.last_message_text = None
+
+    @property
+    def machine_label(self):
+        """HTML line identifying which machine and wrapper a message is from."""
+        return f"🖥 <b>{html.escape(self.hostname)}</b> (PID: {self.pid})"
 
     async def update_dashboard_message(self, bot_api, force=False):
         if not self.dashboard_message_id:
@@ -118,12 +127,11 @@ class TeleWrapperzBot:
         if not clean_logs.strip():
             logs = "Waiting to start..." if not has_started else "Starting..."
 
-        safe_hostname = html.escape(self.hostname)
         safe_command = html.escape(self.command)
         safe_gpu_stats = html.escape(gpu_stats) if gpu_stats else ""
 
         header = (
-            f"🖥 <b>{safe_hostname}</b> (PID: {self.pid})\n"
+            f"{self.machine_label}\n"
             f"⚙️ <code>{safe_command}</code>\n\n"
             f"Status: {status_icon}\n"
             f"Time: {duration}\n"
@@ -171,6 +179,15 @@ class TeleWrapperzBot:
     def get_keyboard(self):
         """Generates inline keyboard for dashboard."""
         pfx = f"{self.session_id}"
+        has_started = getattr(self.process_manager, "has_started", True)
+
+        if (
+            has_started
+            and not self.process_manager.is_running
+            and not self.safe_close
+        ):
+            # The wrapper is about to exit: nobody would answer the buttons.
+            return None
 
         buttons = [
             [InlineKeyboardButton("🔄 Refresh", callback_data=f"refresh:{pfx}")],
@@ -186,7 +203,6 @@ class TeleWrapperzBot:
                 ]
             )
 
-        has_started = getattr(self.process_manager, "has_started", True)
         if not has_started:
             if self.queue_ready:
                 buttons.append(
@@ -260,6 +276,7 @@ class TeleWrapperzBot:
             chat_id=self.chat_id,
             text=(
                 "⚠️ <b>High CPU Temperature</b>\n\n"
+                f"{self.machine_label}\n"
                 f"CPU: {cpu_temp:.0f}°C (threshold: {self.CPU_TEMPERATURE_ALERT_THRESHOLD}°C)"
             ),
             parse_mode=ParseMode.HTML,
@@ -287,7 +304,11 @@ class TeleWrapperzBot:
             met = condition_is_met(self.queue_until, metrics)
         except QueueConditionError as exc:
             self.queue_ready = True
-            await bot_api.send_message(chat_id=self.chat_id, text=f"❌ {exc}")
+            await bot_api.send_message(
+                chat_id=self.chat_id,
+                text=f"{self.machine_label}\n❌ {html.escape(str(exc))}",
+                parse_mode=ParseMode.HTML,
+            )
             return
         if met:
             self.queue_ready = True
@@ -299,6 +320,7 @@ class TeleWrapperzBot:
                     chat_id=self.chat_id,
                     text=(
                         "🔔 <b>Queue Condition Met</b>\n\n"
+                        f"{self.machine_label}\n"
                         "Resources required to execute the command are now available!\n"
                         f"⚙️ <code>{safe_cmd}</code>\n"
                         f"⏳ Condition met: <code>{safe_cond}</code>\n"
@@ -312,6 +334,8 @@ class TeleWrapperzBot:
 
     def get_completion_keyboard(self):
         """Generates inline keyboard for job completion notification."""
+        if not self.safe_close:
+            return None
         pfx = f"{self.session_id}"
         buttons = []
         if self.log_file_path and os.path.exists(self.log_file_path):
@@ -347,7 +371,6 @@ class TeleWrapperzBot:
             title = "❌ <b>Job Failed!</b>"
             status_text = f"❌ Error (Exit: {return_code})"
 
-        safe_hostname = html.escape(self.hostname)
         safe_command = html.escape(self.command)
 
         raw_logs = (
@@ -359,7 +382,7 @@ class TeleWrapperzBot:
 
         header = (
             f"{title}\n\n"
-            f"🖥 <b>{safe_hostname}</b> (PID: {self.pid})\n"
+            f"{self.machine_label}\n"
             f"⚙️ <code>{safe_command}</code>\n\n"
             f"Status: {status_text}\n"
             f"⏱️ Duration: {duration}\n"
@@ -403,18 +426,30 @@ class TeleWrapperzBot:
         msg_text = self.build_completion_text()
         keyboard = self.get_completion_keyboard()
 
-        try:
-            await bot_api.send_message(
-                chat_id=self.chat_id,
-                text=msg_text,
-                parse_mode=ParseMode.HTML,
-                reply_markup=keyboard,
-            )
-        except Exception as e:
-            print(f"Failed to send completion notification: {e}")
+        for delay in (*self.RETRY_DELAYS, None):
+            try:
+                await bot_api.send_message(
+                    chat_id=self.chat_id,
+                    text=msg_text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=keyboard,
+                )
+                break
+            except Exception as e:
+                print(f"Failed to send completion notification: {e}")
+                if (
+                    delay is None
+                    or isinstance(e, BadRequest)
+                    or not isinstance(e, (NetworkError, RetryAfter))
+                ):
+                    break
+                await self._wait_before_retry(e, delay)
 
+        # Without safe_close there is no "Download Log" button afterwards, so
+        # the log is attached on success too.
+        failed = self.process_manager.return_code != 0
         if (
-            self.process_manager.return_code != 0
+            (failed or not self.safe_close)
             and self.log_file_path
             and os.path.exists(self.log_file_path)
         ):
@@ -424,12 +459,38 @@ class TeleWrapperzBot:
                         chat_id=self.chat_id,
                         document=f,
                         filename=os.path.basename(self.log_file_path),
-                        caption=f"📄 Failure Log: {os.path.basename(self.log_file_path)}",
+                        caption=(
+                            f"📄 {'Failure Log' if failed else 'Log'} from "
+                            f"{self.hostname}: {os.path.basename(self.log_file_path)}"
+                        ),
                     )
             except Exception as e:
-                print(f"Failed to send failure log document: {e}")
+                print(f"Failed to send log document: {e}")
 
         return True
+
+    @staticmethod
+    async def _wait_before_retry(error, delay):
+        if isinstance(error, RetryAfter):
+            retry_after = error.retry_after
+            if hasattr(retry_after, "total_seconds"):
+                retry_after = retry_after.total_seconds()
+            delay = max(delay, retry_after)
+        await asyncio.sleep(delay)
+
+    async def finish(self, bot_api):
+        """Publishes the final state, then closes unless safe_close is set."""
+        try:
+            await self.notify_completion(bot_api)
+            for delay in (0, *self.RETRY_DELAYS):
+                await asyncio.sleep(delay)
+                if not self.dashboard_message_id:
+                    break
+                if await self.update_dashboard_message(bot_api, force=True):
+                    break
+        finally:
+            if not self.safe_close:
+                self.shutdown_signal = True
 
     async def check_completion(self, bot_api):
         if (
@@ -522,7 +583,7 @@ class TeleWrapperzBot:
                         safe_cmd = html.escape(self.command)
                         now_time = datetime.now().strftime("%H:%M:%S")
                         await query.edit_message_text(
-                            f"✅ <b>Command approved and started!</b>\n⚙️ <code>{safe_cmd}</code>\n🕒 Last Update: <code>{now_time}</code>",
+                            f"✅ <b>Command approved and started!</b>\n{self.machine_label}\n⚙️ <code>{safe_cmd}</code>\n🕒 Last Update: <code>{now_time}</code>",
                             parse_mode=ParseMode.HTML,
                         )
                     except Exception:
